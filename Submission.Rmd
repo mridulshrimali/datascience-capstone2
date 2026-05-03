@@ -1,0 +1,508 @@
+---
+title: Capstone - Create Your Own
+      "Mortgage Approval Propensity"
+author: "Mridul Shrimali"
+date: "2026-04-19"
+output: pdf_document
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Introduction  
+
+## Overview  
+
+This report presents the 'Create Your Own' project for HarvardX Professional Certificate in Data Science. The goal of this project is to build a 'Mortgage Approval Propensity Model', capable of predicting the Mortgage Approval given key application parameters like loan amount, property value, debts and borrower income.
+
+The project draws from publicly available 'HMDA' data set, available at HMDA/FFIEC website to build this model. 
+
+## Background
+
+The HMDA (Home Mortgage Disclosure Act), aims to prevent discrimination in Mortgages (financial transaction where institutions lend money against real estate to individuals/businesses) for any bias include race, ethnicity, age and sex in US geography. The act requires financial institutions to report data on mortgage applications, originations, and purchases to track lending patterns and detect potential discrimination.
+
+The entities engaged in Real Estate lending above certain minimum threshold levels, report their activity periodically (quarterly/annually) to governing body, the report consists of 86 data points, that include borrower demographic information, key financial parameters pertaining to application, decision taken on application and reasoning supporting the decision.
+
+The principles of Mortgage Lending involves 3 C's,  
+  - Credit - willingness of borrower to payback the loan(s), their credit score and past behavior towards borrowed money
+  - Capacity - ability of borrower to payback, their income and their assets
+  - Collateral - underlying asset (Real Estate / home) that can be leveraged in case borrower fails to payback
+
+The HMDA data includes the 'capacity' (income) and 'Collateral' (property) details, due to privacy/proprietary reasons the 'Credit' measure in form of Credit Score is not included in the HMDA data.
+
+The project will leverage this HMDA data submitted by lenders to extract key parameters and modelling to arrive at likelihood of mortgage approval.
+
+
+```{r libraries, include = FALSE}
+
+###################################################################
+# Install required libraries                                      #
+###################################################################
+if(!require(tidyverse)) install.packages("tidyverse", repos = "http://cran.us.r-project.org")
+if(!require(dplyr)) install.packages("dplyr", repos = "http://cran.us.r-project.org")
+if(!require(data.table)) install.packages("data.table", repos = "http://cran.us.r-project.org")
+if(!require(gridExtra)) install.packages("gridExtra", repos = "http://cran.us.r-project.org")
+if(!require(patchwork)) install.packages("patchwork", repos = "http://cran.us.r-project.org")
+if(!require(caret)) install.packages("caret", repos = "http://cran.us.r-project.org")
+if(!require(randomForest)) install.packages("randomForest", repos = "http://cran.us.r-project.org")
+
+library(dplyr)
+library(tidyverse)
+library(data.table)
+library(gridExtra)
+library(patchwork)
+library(caret)
+library(randomForest)
+
+options(digits = 3)
+options(timeout = 120)
+
+```
+
+\newpage
+
+# Method & Data Analysis  
+
+## Data Selection  
+
+The HMDA data is submitted by entities to governing agency in specified format. We download the data from CFPB site for year 2025 with the header information, unzip and load from text file. 
+Note: The download data set could change, if lenders submit new or correction to prior submitted data set.
+
+The data submission has 85 data points (refer appendix), lenders with large activity volumes are required to submit all 85 data elements as applicable, small lenders with lesser volumes are required to submit smaller/abridged data set with 25 data elements.
+
+```{r readdata, echo  = FALSE}
+
+###################################################################
+# Source data from CFPB site for HMDA LAR                         #
+###################################################################
+
+# LAR (Loan Applications) Data 
+# https://files.ffiec.cfpb.gov/modified-lar/combined-mlar/2025/2025_combined_mlar_header.zip
+#
+
+zipfile <- "2025_combined_mlar_header.zip"
+# Downloads file in repository directory, if not already present.
+if(!file.exists(zipfile))
+  download.file("https://files.ffiec.cfpb.gov/modified-lar/combined-mlar/2025/2025_combined_mlar_header.zip",zipfile)
+
+# Unzip to txt file.
+txtfile <- "2025_combined_mlar_header.txt"
+if(!file.exists(txtfile))
+  unzip(zipfile,txtfile)
+
+# Read header information
+originalcolumns <- names(read.table(txtfile, header = TRUE, nrows = 1, sep = "|"))
+
+# Select columns to extract, filter unwanted data elements.
+columns <- c("lei","loan_type","loan_purpose","preapproval","occupancy_type","loan_amount","action_taken",
+             "state_code","income", "lien_status","debt_to_income_ratio",
+              "combined_loan_to_value_ratio","open_end_line_of_credit","property_value",
+             "reverse_mortgage","business_or_commercial_purpose")
+
+# Read LAR Data from txt file in full one-shot.
+lardata <- fread(txtfile, sep = "|", select = columns, header = TRUE)
+
+# Remove observations that does not align with objective of forward, first lien, residential mortgages
+lardata <- lardata %>% 
+    filter(business_or_commercial_purpose == '2' & 
+          reverse_mortgage == '2' & 
+          open_end_line_of_credit == '2' & 
+          lien_status == '1' &
+          preapproval == '2' &
+          action_taken %in% c('1','2','3','6','7','8')) %>%
+    select( -business_or_commercial_purpose, -reverse_mortgage,-open_end_line_of_credit, -lien_status, -preapproval)
+
+```
+
+Upon review of these data elements, aligning with the project objective, removed following data elements,  
+  - Demographic data (13 - 44) : These are not related to determine Mortgage Propensity.  
+  - AUS & Denial Reasons (52-55,78-82): These data elements are resulting from decision outcome, and thus cannot be used for prediction.
+
+There are 13+ Mn observations in entire data set. The following data observations were removed, to align with project scope, 
+  - "business_or_commercial_purpose" (exclude commercial/business lending, they follows different criteria for approvals)  
+  - "reverse_mortgage" (exclude reverse mortgage transactions)  
+  - "lien_status" (exclude second liens, these are loans in addition to existing Mortgage loans)  
+  - "open_end_line_of_credit" (exclude open ended line of credits)  
+  - "preapproval" (these are not really loans, but intention to lend money for unknown property with estimated value)  
+  - Incomplete Applications ("action_taken" = '4' Application Withdrawn or '5' File Incomplete or '6' Purchased Applications)  
+
+The field details and definitions can be found at below link as well,
+https://ffiec.cfpb.gov/documentation/publications/loan-level-datasets/lar-data-fields
+
+We will review summary of resulting data set, number of lending entity in submitted data, and check for any remaining 'NA' values in data.
+
+```{r loaddata, echo  = TRUE}
+
+# Review data characteristics. 
+summary(lardata)
+n_distinct(lardata$lei)
+colSums(is.na(lardata))
+
+```
+
+## Data Tranformation  
+
+The summary indicates, 6.7 Mn observations, received from ~2,700 entities (lei indicates unique lending entity).
+
+The following data transformations were performed, 
+
+a) 'action-taken' transformed to 'Decision' factor variable with two values, per below,\
+
+  | #  | action_taken                                    |  Decision  |   
+  |:---| :----------------------------------------------:|-----------:|   
+  | 1  | Loan originated                                 |  Approved  |   
+  | 2  | Application approved but not accepted           |  Approved  |   
+  | 3  | Application denied                              |  Denied    |   
+  | 4  | Application withdrawn by applicant              |  -removed -|   
+  | 5  | File closed for incompleteness                  |  -removed -|   
+  | 6  | Purchased Loan                                  |  -removed- |   
+  | 7  | Preapproval request denied                      |  Denied    |   
+  | 8  | Preapproval request approved but not accepted   |  Approved  |    
+
+b) 'debt_to_income_ratio' is a mix of bins (on extremes) and values in-between. 
+    E.g   20%-<30% , 36%
+    This field is converted to numeric, with bins imputed at mid-value of range, and jittered to spread out data at random for subsequent modelling.
+
+c) The 'income' per definition is captured in 000s, however,  
+    - some observations have amount much higher than $10mn,
+    - some observations have income amount less than $0, data submitted by these lenders is likely incorrect.
+    As part of data cleaning we will remove these outliers observations. 
+
+d) Some observations have 'NA' values for 'debt_to_income_ratio' and 'property_value', these two are key predictor variables, hence as part of cleaning efforts we would remove those observations from data set as part of cleaning.
+
+e) We will also define a new variable 'ltv', as ratio of loan_amount to property_value, one of the key variable for measuring collateral criteria in 3C of mortgage lending. (We could have used 'combined_loan_to_value_ratio' but it gets muddled by other debts on properties). The 'ltv' indicates loan against the property value and should generally be less than 100, we removed any observations where this ratio was higher than 150, likely resulting from incorrect property_value.
+
+Reviewing transformed data,  
+
+```{r datacleaning, echo = FALSE, warning = FALSE}
+##########################################################################
+# Data transformations and cleaning                                      #
+##########################################################################
+
+# Remove null property_values, null income, income above $10mn and negative income values.
+# Create decision (2 level factor) variable, extract bin information from debt_to_income_ratio,
+# get mid-value for DTI bins, add jitter so data can be spared out for KNN and RF algorithms.
+# Remove outliers null debt_to_income and null LTV values.
+
+lardata <- lardata %>% 
+  filter( !is.na(property_value) &
+    !is.na(income) & 
+    !income > 100000 & 
+    !income < 0 ) %>%
+  mutate( Decision = factor(if_else(action_taken %in% c('1','2','8'), 1,0)),
+    debt_to_income_ratio = sapply(str_extract_all(debt_to_income_ratio,"\\d+\\.?\\d*"),function(x) mean(as.numeric(x))),
+    loan_amount = as.numeric(loan_amount/1000),
+    property_value = as.numeric(property_value)/1000,
+    ltv = as.numeric(loan_amount)/property_value*100) %>%                
+  filter( !is.na(debt_to_income_ratio) &
+    !is.na(ltv) & 
+    ltv <= 150 & 
+    !income < 0 ) %>%
+  mutate( debt_to_income_ratio = ifelse(debt_to_income_ratio %in% c(20,25,33,55,60),
+         jitter(debt_to_income_ratio, amount = 3), jitter(debt_to_income_ratio))) %>%
+  select(-lei, -combined_loan_to_value_ratio, -occupancy_type, -action_taken, -state_code)
+
+```
+
+
+```{r datacleaning2, echo = TRUE, warning = FALSE}
+
+# Run summary to analyze data, check for any residual NA values in data. 
+summary(lardata)
+colSums(is.na(lardata))
+```
+
+The transformed data has ~4 mn observations with key data elements and decision included in the data set. We will perform exploratory data analysis on this data set.
+
+\newpage
+
+## Data Exploration  
+
+The transformed data set has ~4 mn observations, with 18% denied and ~82% approved observations.
+
+The debt_to_income_ratio & ltv histogram & density plots indicates that lower debt_to_income and ltv values have higher approvals and higher values indicate lower approval rates. 
+
+```{r edaplots1 , fig.width = 8, fig.height = 4 , echo = FALSE, warning = FALSE}
+
+# Proportions of Decision class (approval/denials).
+prop.table(table(lardata$Decision))*100
+
+# Plot debt_to_income histogram and density with Decision as fill. 
+p1 <- ggplot(lardata, aes(x = debt_to_income_ratio, color = Decision, fill = Decision)) +
+  geom_histogram(alpha = 0.8, binwidth = 5,position = "dodge") +
+  geom_density(aes(y = after_stat(count) *1.0), fill = NA) +
+  labs( title = "Debt-to-Income histogram & density" , x = "Debt-to-Income" , y = "Density(Counts)") +
+  theme(plot.title = element_text(size =10, color = 'blue'),legend.position = 'bottom')
+
+# Plot ltv histogram and density with Decision as fill. 
+p2 <- ggplot(lardata, aes(x = ltv, color = Decision, fill = Decision)) +
+  geom_histogram(alpha = 0.8, binwidth = 10,position = "dodge") +
+  geom_density(aes( y = after_stat(count) *1.0), fill = NA) +
+  labs( title = "LTV (Loan to Value) histogram & density" , x = "LTV" , y = "Density(Counts)") +
+  theme(plot.title = element_text(size =10, color = 'blue'),legend.position = 'bottom')
+
+p1 + p2 + plot_layout(ncol = 2)
+
+```
+
+The income plot indicates lower incomes have higher denial rates compare to higher income values.
+
+The loan_type indicates type of loan being considered. The average DTI and LTV indicates certain loan_type would have lower averages for DTI and LTV, this information would help increase accuracy.  
+   - 1 : Conventional  
+   - 2 : FHA  
+   - 3 : VA &  
+   - 4 : USDA  
+
+```{r edaplots2 , fig.width = 8, fig.height = 4 , echo = FALSE, warning = FALSE}
+
+# Plot income histogram and density with Decision as fill. 
+p3 <- ggplot(lardata, aes(x = income, color = Decision, fill = Decision)) +
+  geom_histogram(alpha = 0.5, binwidth = 10,position = "dodge") +
+  geom_density(aes( y = after_stat(count) * 10.0), fill = NA) +
+  xlim(0,1000) +
+  labs( title = "Income" , x = "Income" , y = "Density(Counts)") +
+  theme(plot.title = element_text(size =10, color = 'blue'),legend.position = 'bottom')
+
+# Plot loan_type (4 categories) with average DTI and average LTV values.
+p4 <- lardata %>%
+  group_by(loan_type) %>%
+  summarize (Counts = trunc(n()/1000), AvgDTI = mean(debt_to_income_ratio), AvgLTV = mean(ltv)) %>%
+  pivot_longer(cols = c('AvgDTI','AvgLTV'),names_to = "variable", values_to = "value") %>% 
+  ggplot(aes(x = loan_type, y = value, color = variable, fill = variable)) +
+  geom_text(aes(label = Counts), color = 'black') +    
+  geom_bar(alpha = 0.7, stat = "identity", position = "dodge") +
+  labs( title = "DTI/LTV and Counts for Loan Types" , x = "Loan Type" , y = "DTI / LTV (Counts in 000s)") +
+  theme(plot.title = element_text(size =10, color = 'blue'),legend.position = 'bottom')
+
+p3 + p4 + plot_layout(ncol =2)
+
+```
+
+The USDA, VA & FHA loans are programs by federal government that encourage home ownership for rural, veterans and low-income borrowers respectively. Thus these loan_types have higher LTV metrics.
+
+We would sample a data slice for further visualization of interdependence using scatter plots. The Debt_to_income_ratio and LTV scatter_plot with Decision suggests, higher DTI and LTV values results in denial. The scatter plot for income and loan amount indicates, lower income are determinant loan_amount not so much in approval/denial or loan. 
+
+```{r edaplots3 , fig.width = 8, fig.height = 4 , echo = FALSE, warning = FALSE}
+
+# Slice reference data for intensive process
+lardata_sample <- lardata |> slice_sample(n = 100000)
+
+# Scatter Plot of debt_to_income_ratio vs ltv/ color by decision.
+p5 <- lardata_sample %>% ggplot(aes(debt_to_income_ratio, ltv, col = Decision)) + 
+  geom_point() +
+  labs( title = "Debt-to-Income vs LTV" , x = "Debt-to-Income" , y = "LTV") +
+  theme(plot.title = element_text(size =10, color = 'blue'),legend.position = 'bottom')
+
+# Scatter Plot of income vs LTV / color by decision.
+p6 <- lardata_sample %>% ggplot(aes(income,loan_amount, col = Decision)) + 
+  geom_point() + 
+  scale_x_continuous(trans= 'log10',limits = c(1,10000)) +
+  scale_y_continuous(trans= 'log10',limits = c(1,10000)) +
+  labs( title = "Income vs Loan Amount" , x = "Income (in 000s)" , y = "Loan Amount (in 000s)") +
+  theme(plot.title = element_text(size =10, color = 'blue'),legend.position = 'bottom')
+
+p5 + p6 + plot_layout(ncol =2)
+
+```
+
+Finally we also draw a box-plot on Debt_to_income our key predictor variable to determine separation for approved/denied classes. The Denied class have higher mean DTI vs Approved class.
+
+```{r edaplots4 , fig.width = 4, fig.height = 4 , echo = FALSE, warning = FALSE}
+
+# Boxplot of DTI vs Decision.
+p7 <- lardata_sample %>% ggplot(aes(x = Decision, y = debt_to_income_ratio)) +
+      geom_boxplot () +
+      stat_summary( fun = "mean", geom = "text", aes(label = after_stat(round(y,2)))) +
+      labs( title = "DTI Boxplot" , x = "Decision" , y = "Debt to Income Ratio") +
+      theme(plot.title = element_text(size =10, color = 'blue'),legend.position = 'bottom')
+
+p7
+```
+
+The correlation matrix for Decision vs predictor variables LTV, DTI, income, loan_type, and property_value indicates higher correlation between Decision and Debt_to_income.
+
+```{r edaplots5 , echo = FALSE, warning = FALSE}
+
+# Measure Correlation between Decision and other variables.
+lardata %>%
+  select(Decision, ltv, debt_to_income_ratio, property_value,income, loan_type) %>%
+  mutate(Decision = as.numeric(Decision)) %>%
+  cor(., use = "complete.obs")
+
+```
+
+
+\newpage
+
+# Modelling & Analysis  
+
+The data exploration suggests there is correlation between debt_to_income_ration and Decision outcome, with additional predicting power in income and ltv parameters. 
+
+We will be iterating through different models and measuring 'confusion matrix', we focus and 3 parameters of 'accuracy', 'sensitivity' and 'specificity'. The 'sensitivity' (TP/TP+FN) considering 0 - Denial as Positive Class would be important to monitor as the Denials contribute ~18% of overall population.
+
+The modelling starts with guessing an outcome with equal probabilities for either 'Approval' or 'Denial. The modelling then approach informed guess based on overall averages to guess outcome in proportional probabilities. These two are used to set benchmarks for further results analysis. 
+
+```{r modelling1 , include  = FALSE, warning = FALSE }
+
+###################################################################
+# Create HOLD out data set. Create train and test data set        #
+###################################################################
+## Separate out Final holdout data set. 
+set.seed(1, sample.kind ="Rounding")
+hold_index <- createDataPartition(y = lardata$Decision, times =1 , p = 0.2, list = FALSE)
+refdata <- lardata[-hold_index,]
+holdout <- lardata[hold_index,]
+
+## Create training and test data set from reference data set. 
+test_index <- createDataPartition(y = refdata$Decision, times = 1 , p = 0.2, list = FALSE)
+traindata  <- refdata[-test_index,]
+testdata   <- refdata[test_index,]
+
+###################################################################
+# Build model                                                     #
+###################################################################
+
+# Set benchmark / guessing the Decision
+y_hat <- as.factor(sample(c('1','0'), nrow(testdata), replace = TRUE))
+guess <- confusionMatrix(y_hat,testdata$Decision)
+
+# Capture results in results data.tibble.
+results <- data_frame( method = "Just Guess", accuracy = guess$overall['Accuracy'], 
+                                              specificity = guess$byClass['Specificity'],
+                                              sensitivity = guess$byClass['Sensitivity'])
+
+# Set benchmark / educated guess and run confusion matrix.
+p <- mean(traindata$Decision == 1)
+y_hat <- as.factor(sample(c('1','0'), nrow(testdata), replace = TRUE, prob = c(p,1-p)))
+informedguess <- confusionMatrix(y_hat,testdata$Decision)
+
+# Capture results in results data.tibble.
+results <- bind_rows(results, data_frame( method = "Informed Guess", accuracy = informedguess$overall['Accuracy'], 
+                       specificity = informedguess$byClass['Specificity'],
+                       sensitivity = informedguess$byClass['Sensitivity']))
+
+results
+
+```
+
+We then approach regression technique using glm modelling using binomial family. The regression includes debt_to_income_ratio, income, property_value, ltv and loan_type variables. The low sensitivity indicates the 'Denials' are not handled very well in this model.
+
+Next we approach the k nearest neighbor modelling, the k parameter was iterated for odd values from 1 through 35, the 33 seems to provide better accuracy and sensitivity combination and thus the k = 33 was selected for final knn model. The knn seems to indicate higher accuracy and sensitivity, encouraging to use Random Forest model for the prediction.
+
+
+```{r modelling2 , include  = FALSE, warning = FALSE}
+
+# Run/Fit Glm linear model, predict and run confusion matrix 
+glmfit <- traindata %>% glm(formula = Decision ~ debt_to_income_ratio + income + property_value + ltv + loan_type, family = 'binomial')
+p_hat <- predict(glmfit,testdata,type = "response")
+glm_y_hat <- as.factor(ifelse(p_hat > 0.5,1,0))
+glmpred <- confusionMatrix(glm_y_hat,testdata$Decision)
+
+# Capture results in results data.tibble.
+results <- bind_rows(results, data_frame( method = "Glm Prediction", accuracy = glmpred$overall['Accuracy'], 
+                                          specificity = glmpred$byClass['Specificity'],
+                                          sensitivity = glmpred$byClass['Sensitivity']))
+
+# Sample and create short data set for KNN and RF models.
+traindata_short <- traindata |> slice_sample(n = 100000)
+
+# Run/Fit Knn model, using three variables, predict and run confusion matrix.
+# KNN was iterated with K = 1 - 35 all odd numbers and finally k=33 was selected.
+knnfit <- train(Decision ~ debt_to_income_ratio + income + property_value, 
+                data = traindata_short,
+                method = "knn", 
+                preProcess = c("center", "scale","medianImpute"),
+                tuneGrid = expand.grid(k = c(29,33)))
+
+knn_y_hat <- predict(knnfit,testdata, type = "raw")
+knnpred <- confusionMatrix(knn_y_hat,testdata$Decision)
+
+# Capture results in results data.tibble.
+results <- bind_rows(results, data_frame( method = "Knn Prediction", accuracy = knnpred$overall['Accuracy'], 
+                                          specificity = knnpred$byClass['Specificity'],
+                                          sensitivity = knnpred$byClass['Sensitivity']))
+
+# Run/Fit Random/Forest model, using three variables, predict and run confusion matrix.
+rffit <- train(Decision ~ debt_to_income_ratio + income + property_value,
+               data = traindata_short,
+               method = "rf",
+               ntree = 200,
+               nodesize = 5,
+               preProcess = c('medianImpute'))
+
+rf_y_hat <- predict(rffit, testdata)
+rfpred <- confusionMatrix(rf_y_hat,testdata$Decision)
+
+# Capture results in results data.tibble.
+results <- bind_rows(results, data_frame( method = "Random Forest Prediction", accuracy = rfpred$overall['Accuracy'], 
+                                          specificity = rfpred$byClass['Specificity'],
+                                          sensitivity = rfpred$byClass['Sensitivity']))
+
+
+```
+
+We tried the Random Forest model over sample sliced data set, the RandomForest tuning was performed to achieve model results in reasonable time frame, by limiting 'ntree' and 'nodesize' parameters.
+
+Note: 
+1. Both knn and RF models were build over slice of data due to computation constraints and speed.
+2. Both knn and Random forest takes some time to execute over large data set. 
+
+# Results  
+
+The table below shows comparison of different modelling approaches, 
+  - Informed guess could provide 71% accuracy but lacks sensitivity
+  - Glm performs poor on the sensitivity
+  - KNN and Random Forest performs better, and Randon Forest performs better with Sensitivity metrics. 
+
+```{r results , echo = FALSE, warning = FALSE}
+
+###################################################################
+# Publish results / select RF as final model                       #
+###################################################################
+
+# Assess Final model 
+final_y_hat <- predict(rffit, holdout)
+finalpred <- confusionMatrix(final_y_hat,holdout$Decision)
+results <- bind_rows(results, data_frame( method = "Final (RF) Prediction", accuracy = finalpred$overall['Accuracy'], 
+                                          specificity = finalpred$byClass['Specificity'],
+                                          sensitivity = finalpred$byClass['Sensitivity']))
+
+#Publish results
+results
+
+```
+
+The final results for Holdout data set indicates over 86% accuracy, 96% specificity (predict approvals - positive class '0'), and 36% sensitivity (predict denials). 
+
+# Conclusion  
+
+The final model was able to predict with 86% accuracy, though sensitivity was limited. The model data lacks one key aspect of information 'Credit' score of borrowers,the data point was added briefly and then discontinued soon after in 2018 due to proprietary and privacy concerns in HMDA data-set.
+
+I believe the missing data of 'Credit' could explain the lower 'sensitivity' (ability to predict denials) in this case. The 'Credit' is one of the primary reason mortgages are denied. This could be established by looking at denial reasons for denied population as well.
+
+The model could provide good initial filtering and routing mechanism for introductory online borrower interaction while looking for Mortgages. 
+
+# Future Enhancements
+The model could be enhanced in following ways for future performance. 
+ - Expand to include and predict loan_type that borrower would likely qualify
+ - Expand to include second liens and reverse mortgages and predict their outcome
+ - Exploration of lender specific decision behaviors and data anomalies
+ - Addition of credit score in private/enterprise setting to the model to predict mortgage approval propensity. 
+
+## References
+1. HMDA Resources
+   https://www.ffiec.gov/sites/default/files/data/hmda/2024Guide.pdf
+   https://files.ffiec.cfpb.gov/modified-lar/combined-mlar/2025/2025_combined_mlar_header.zip
+   
+Note: The data is used for academic purpose only as part of Create Your Own project by author. 
+
+## Appendix
+
+1. List of data elements in original LAR Data.
+
+```{r appendix , echo = FALSE, warning = FALSE}
+
+originalcolumns
+
+```
